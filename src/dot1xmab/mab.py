@@ -8,23 +8,25 @@ import json
 ERROR = "invalid access request"
 STAGES = ("request", "endpoint", "method", "policy", "verdict")
 POLICIES = ("closed", "open")
-DEFAULT_POLICY = "open"
+DEFAULT_POLICY = "closed"
 METHODS = ("both", "dot1x", "mab")
 DOMAINS = ("corp", "guest", "voice")
 EAP = ("success", "timeout", "identity")
 TYPES = ("phone", "printer", "camera", "unknown")
+PORT_MIN = 4
+PORT_MAX = 20
 PORT_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789/-"
 HEX = "0123456789abcdef"
 OUIS = {
     "001a2b": "phone",
-    "001b63": "camera",
+    "001b63": "printer",
     "0026bb": "camera",
     "0090a9": "phone",
 }
 VLANMAP = {
     ("corp", "dot1x"): 120,
     ("corp", "mab"): 130,
-    ("guest", "mab"): 201,
+    ("guest", "mab"): 200,
     ("voice", "dot1x"): 320,
     ("voice", "mab"): 310,
 }
@@ -42,8 +44,8 @@ def _text(value, limit):
 
 
 def _port(value):
-    text = _text(value, 24)
-    if len(text) < 4:
+    text = _text(value, PORT_MAX)
+    if len(text) < PORT_MIN:
         raise ValueError(ERROR)
     if text[0] not in "abcdefghijklmnopqrstuvwxyz":
         raise ValueError(ERROR)
@@ -69,6 +71,8 @@ def _mac(value):
     for part in parts:
         if len(part) != 2 or any(char not in HEX for char in part):
             raise ValueError(ERROR)
+    if text in ("00-00-00-00-00-00", "ff-ff-ff-ff-ff-ff"):
+        raise ValueError(ERROR)
     if int(parts[0], 16) % 2:
         raise ValueError(ERROR)
     return text
@@ -94,7 +98,7 @@ def _endpoint(value):
 
 def canonical_request(raw):
     """Serialize a submission into compact canonical bytes."""
-    return json.dumps(raw, sort_keys=False, ensure_ascii=True, separators=(",", ":")).encode(
+    return json.dumps(raw, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode(
         "ascii"
     )
 
@@ -167,16 +171,26 @@ def check_endpoint(state):
 
 
 def choose_method(state):
-    """Fall back to mab only when the eap exchange timed out."""
+    """Resolve the effective access method from the eap outcome and the
+    declared method.
+
+    success  -> dot1x is accepted only when the declaration is dot1x/both;
+    timeout  -> mab is accepted only when the declaration is mab/both;
+    identity -> always refused.  Every other combination rolls back here.
+    """
     if state.get("state") != "endpoint":
         return state
     method = state["method"]
     eap = state["eap"]
     if eap == "success":
+        if method not in ("dot1x", "both"):
+            raise ValueError(ERROR)
         effective = "dot1x"
-    elif eap == "timeout" and method in ("mab", "both", "dot1x"):
+    elif eap == "timeout":
+        if method not in ("mab", "both"):
+            raise ValueError(ERROR)
         effective = "mab"
-    else:
+    else:  # eap == "identity"
         raise ValueError(ERROR)
     out = dict(state)
     out["method_used"] = effective
@@ -219,7 +233,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: index + 2]),
+        "stages": list(STAGES[: index + 1]),
         "port": "",
         "mac": "",
         "method": "",
